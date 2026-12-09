@@ -122,7 +122,7 @@ repeatedly apply install-mode renders must manage the profile separately.
 | services.pm-openfga-authz-webhook.enabled | bool | `true` |  |
 | services.pm-openfga-operator.enabled | bool | `true` |  |
 | services.portal.enabled | bool | `true` |  |
-| services.provider-operator.enabled | bool | `false` |  |
+| services.provider-operator.enabled | bool | `true` |  |
 | services.terminal-controller-manager.enabled | bool | `false` |  |
 | tracing.collector.endpoint | string | `"observability-opentelemetry-collector.observability.svc.cluster.local:4317"` |  |
 | tracing.enabled | bool | `false` |  |

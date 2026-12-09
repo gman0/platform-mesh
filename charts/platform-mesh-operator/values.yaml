@@ -161,7 +161,7 @@ services:
   pm-openfga-operator:
     enabled: true
   provider-operator:
-    enabled: false
+    enabled: true
 
   # services
   infra:
