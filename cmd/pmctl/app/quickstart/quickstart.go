@@ -50,6 +50,7 @@ const (
 
 	runtimeAuto   = "auto"
 	runtimeDocker = "docker"
+	runtimePodman = "podman"
 )
 
 // keycloakFlags are the flags that configure Keycloak, and do nothing for Dex.
@@ -77,9 +78,8 @@ repository (--git-root, default: the one of the current directory), whatever
 is in its working tree: the images, the charts and the OCM components are
 built with the checkout's own release tooling, published to a registry
 container next to the cluster, and installed from there. Over an installed
-release this is the upgrade test of that tree. It needs docker (no other
-container runtime builds the images yet), go and task, and container addresses
-that are routable from the host (Linux, OrbStack).
+release this is the upgrade test of that tree. It needs docker or podman
+(nerdctl does not build the images yet), go and task.
 
 The kubeconfig of the cluster and the admin kubeconfig of kcp are written to
 files of their own; ~/.kube/config is not touched.`
@@ -135,7 +135,7 @@ func (o *ClusterOptions) Validate() error {
 		return errors.New("--name must not be empty")
 	}
 	switch o.ContainerRuntime {
-	case runtimeAuto, runtimeDocker, "podman", "nerdctl":
+	case runtimeAuto, runtimeDocker, runtimePodman, "nerdctl":
 		return nil
 	default:
 		return fmt.Errorf("--container-runtime must be one of auto|docker|podman|nerdctl, got %q", o.ContainerRuntime)
@@ -309,12 +309,16 @@ func (o *Options) Complete(cmd *cobra.Command, _ []string) error {
 		}
 		o.GitRoot = strings.TrimSpace(string(root))
 
-		// The build is docker only, and the registry it publishes to has
-		// to sit next to the kind node. So kind does not get to pick
-		// another runtime (KIND_EXPERIMENTAL_PROVIDER, or docker not
-		// running); Validate fails when docker is not usable.
+		// The build runs with the CLI of the runtime, and the registry it
+		// publishes to has to sit next to the kind node. So the runtime is
+		// settled here rather than left to kind: KIND_EXPERIMENTAL_PROVIDER
+		// as kind reads it, docker otherwise. Validate fails when it is not
+		// usable.
 		if o.ContainerRuntime == runtimeAuto {
 			o.ContainerRuntime = runtimeDocker
+			if p := os.Getenv("KIND_EXPERIMENTAL_PROVIDER"); p != "" {
+				o.ContainerRuntime = p
+			}
 		}
 	}
 	return nil
@@ -363,16 +367,19 @@ func (o *Options) Validate() error {
 	if o.SigningIdentity != "" {
 		return errors.New("--signing-identity is only used with --version, not --dev")
 	}
-	if o.ContainerRuntime != runtimeDocker {
-		return fmt.Errorf("--dev only works with docker for now, not %s", o.ContainerRuntime)
+	if o.ContainerRuntime != runtimeDocker && o.ContainerRuntime != runtimePodman {
+		return fmt.Errorf("--dev works with docker and podman, not %s", o.ContainerRuntime)
 	}
 	if _, err := os.Stat(filepath.Join(o.GitRoot, "ocm", "components.yaml")); err != nil {
 		return fmt.Errorf("%s is not a platform-mesh checkout: %w", o.GitRoot, err)
 	}
-	for _, tool := range []string{"docker", "go", "task"} {
+	for _, tool := range []string{o.ContainerRuntime, "go", "task"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			return fmt.Errorf("--dev needs %s: %w", tool, err)
 		}
+	}
+	if o.ContainerRuntime == runtimePodman {
+		return requirePodman()
 	}
 	return requireDocker()
 }
@@ -388,7 +395,17 @@ func requireDocker() error {
 	}
 	// podman answers for docker when podman-docker is installed.
 	if out, err := exec.Command("docker", "--version").Output(); err == nil && strings.Contains(strings.ToLower(string(out)), "podman") {
-		return fmt.Errorf("--dev only works with docker for now, and the docker command is %s", strings.TrimSpace(string(out)))
+		return fmt.Errorf("the docker command is %s: use --container-runtime=podman", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// requirePodman fails unless podman reaches its service (the machine, on
+// macOS), which would otherwise only fail later, and less clearly.
+func requirePodman() error {
+	out, err := exec.Command("podman", "info", "--format", "{{.Host.Arch}}").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("--dev needs a working podman: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

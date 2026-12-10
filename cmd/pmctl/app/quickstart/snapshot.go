@@ -56,18 +56,21 @@ import (
 //	export PM_VERSION=${next#v}.0-snapshot.$(date +%s).g$(git rev-parse --short=7 HEAD)
 //	export COMMIT=$(git rev-parse HEAD)
 //
-//	# 2. A plain-HTTP registry next to the kind node (registry.go).
+//	# 2. A plain-HTTP registry next to the kind node (registry.go), and an
+//	#    HTTP proxy on this machine that forwards its name to the port mapping.
 //	docker run -d --name <cluster>-registry --network kind \
-//	  -v <cluster>-registry-data:/var/lib/registry -p 127.0.0.1::5000 registry:2.8.3
-//	export OCM_REPO=http://<registry IP>:5000/platform-mesh
+//	  -v <cluster>-registry-data:/var/lib/registry -p 127.0.0.1::5000 registry:3
+//	export OCM_REPO=http://<cluster>-registry:5000/platform-mesh
+//	export HTTP_PROXY=http://127.0.0.1:<proxy port>    # for steps 4 and 5
 //
 //	# 3. The image of every component in ocm/components.yaml, several at a time,
 //	#    but those of --skip-components; for those, step 5 runs with
 //	#    SKIP_COMPONENTS=<name>,... and builds neither their charts nor
 //	#    the references to them.
 //	task images-<component> REGISTRY=127.0.0.1:<port> REPO=platform-mesh/platform-mesh \
-//	  VERSION=v$PM_VERSION PUSH=false PLATFORMS=linux/<arch>
+//	  VERSION=v$PM_VERSION PUSH=false PLATFORMS=linux/<arch> CONTAINER_TOOL=docker
 //	docker push 127.0.0.1:<port>/platform-mesh/platform-mesh/<image>:v$PM_VERSION
+//	                                     # podman: CONTAINER_TOOL=podman, push --tls-verify=false
 //
 //	# 4. The pinned tools and the release commands of the checkout, a signing
 //	#    key, and the ocm configuration that holds it.
@@ -131,6 +134,8 @@ type snapshot struct {
 	version  string
 	commit   string
 	registry localRegistry
+	// proxy is the registryProxy the release tools reach the registry through.
+	proxy string
 }
 
 // component is an entry of ocm/components.yaml.
@@ -181,6 +186,9 @@ func (o *Options) buildSnapshot(ctx context.Context) (*source, error) {
 
 	err = o.step("Starting registry", func() error {
 		if s.registry, err = s.ensureRegistry(ctx); err != nil {
+			return err
+		}
+		if s.proxy, err = registryProxy(ctx, s.registry); err != nil {
 			return err
 		}
 		return o.configureNodes(s.registry)
@@ -321,9 +329,15 @@ func (s *snapshot) imageRef(image string) string {
 // (task images-<component>), for the architecture of the container runtime,
 // and pushes it to the registry.
 func (s *snapshot) buildImages(ctx context.Context, components map[string]component) error {
-	arch, err := s.output(ctx, "", nil, "docker", "version", "-f", "{{.Server.Arch}}")
+	// The architecture of the daemon, or of the podman machine; not of
+	// this machine's CLI.
+	archArgs := []string{"version", "-f", "{{.Server.Arch}}"}
+	if s.o.ContainerRuntime == runtimePodman {
+		archArgs = []string{"info", "-f", "{{.Host.Arch}}"}
+	}
+	arch, err := s.output(ctx, "", nil, s.o.ContainerRuntime, archArgs...)
 	if err != nil {
-		return fmt.Errorf("asking docker for its architecture: %w", err)
+		return fmt.Errorf("asking %s for its architecture: %w", s.o.ContainerRuntime, err)
 	}
 	platform := "linux/" + arch
 
@@ -359,7 +373,7 @@ func (s *snapshot) buildImages(ctx context.Context, components map[string]compon
 func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c component, platform string) error {
 	err := s.runTo(ctx, t, s.root, nil, "task", "images-"+name,
 		"REGISTRY="+s.registry.pushHost, "REPO="+imageRepo, "VERSION=v"+s.version,
-		"PUSH=false", "PLATFORMS="+platform)
+		"PUSH=false", "PLATFORMS="+platform, "CONTAINER_TOOL="+s.o.ContainerRuntime)
 	if err != nil {
 		return err
 	}
@@ -371,7 +385,12 @@ func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c compo
 	}
 	for _, image := range sortedKeys(extra) {
 		ref := s.imageRef(image)
-		if err := s.runTo(ctx, t, s.root, nil, "docker", "buildx", "build", "--platform", platform, "--load", "--tag", ref, extra[image]); err != nil {
+		// podman builds into its local storage; it has no buildx and no --load.
+		build := []string{"buildx", "build", "--platform", platform, "--load", "--tag", ref, extra[image]}
+		if s.o.ContainerRuntime == runtimePodman {
+			build = []string{"build", "--platform", platform, "--tag", ref, extra[image]}
+		}
+		if err := s.runTo(ctx, t, s.root, nil, s.o.ContainerRuntime, build...); err != nil {
 			return err
 		}
 		refs = append(refs, ref)
@@ -379,7 +398,13 @@ func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c compo
 
 	for _, ref := range refs {
 		_, _ = fmt.Fprintf(t, "pushing %s\n", ref)
-		if err := s.run(ctx, "", nil, "docker", "push", "-q", ref); err != nil {
+		// docker treats 127.0.0.0/8 as an insecure registry by itself;
+		// podman has to be told that the registry speaks plain HTTP.
+		push := []string{"push", "-q", ref}
+		if s.o.ContainerRuntime == runtimePodman {
+			push = []string{"push", "-q", "--tls-verify=false", ref}
+		}
+		if err := s.run(ctx, "", nil, s.o.ContainerRuntime, push...); err != nil {
 			return err
 		}
 	}
@@ -692,10 +717,16 @@ func readYAML(path string, into any) error {
 // of $HOME/.docker/config.json for every registry it resolves a digest from,
 // and on macOS the keychain helper then prompts. Credentials come from the
 // ocm configuration only.
+//
+// Plain HTTP goes through the registry proxy: the registry is the only
+// plain-HTTP server the tools talk to, and its name does not resolve here.
+// HTTPS is left alone.
 func (s *snapshot) runTool(ctx context.Context, name string, args ...string) error {
 	env := []string{
 		"PATH=" + s.bin() + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + filepath.Join(s.state, "home"),
+		"HTTP_PROXY=" + s.proxy,
+		"http_proxy=" + s.proxy,
 		"OCM_CONFIG=" + s.ocmConfig(),
 		"PM_VERSION=" + s.version,
 		"OCM_REPO=" + s.ocmRepo(),

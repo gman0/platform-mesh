@@ -86,9 +86,16 @@ func (o *DeleteOptions) Run(ctx context.Context) error {
 	if err := provider.Delete(o.Name, o.Kubeconfig); err != nil {
 		return fmt.Errorf("deleting kind cluster %q: %w", o.Name, err)
 	}
-	// What --dev left behind: the registry and the build state.
-	if _, err := exec.LookPath("docker"); err == nil {
-		removeRegistry(ctx, o.Name)
+	// What --dev left behind: the registry and the build state. With auto,
+	// the registry is looked for with every runtime --dev runs it with.
+	runtimes := []string{o.ContainerRuntime}
+	if o.ContainerRuntime == runtimeAuto {
+		runtimes = []string{runtimeDocker, runtimePodman}
+	}
+	for _, runtime := range runtimes {
+		if _, err := exec.LookPath(runtime); err == nil {
+			removeRegistry(ctx, runtime, o.Name)
+		}
 	}
 	if state, err := stateDir(o.Name); err == nil {
 		if err := os.RemoveAll(state); err != nil {

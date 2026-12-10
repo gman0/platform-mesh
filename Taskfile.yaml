@@ -445,9 +445,11 @@ tasks:
       PLATFORMS: '{{.PLATFORMS | default "linux/amd64"}}'        # multi-arch (e.g. linux/amd64,linux/arm64) requires PUSH=true
       CONTEXT: '{{.CONTEXT | default "."}}'                      # build context; repo root by default (local module replacements)
       METADATA_FILE: '{{.METADATA_FILE | default ""}}'           # write buildx metadata (incl. containerimage.digest) here for signing
+      CONTAINER_TOOL: '{{.CONTAINER_TOOL | default "docker"}}'   # docker (buildx) or podman (PUSH=false, no METADATA_FILE)
     cmds:
       - task: _image
         vars:
+          CONTAINER_TOOL: "{{.CONTAINER_TOOL}}"
           COMPONENT: "{{index .MATCH 0}}"
           REGISTRY: "{{.REGISTRY}}"
           REPO: "{{.REPO}}"
@@ -515,6 +517,20 @@ tasks:
         [ -n "$meta" ] && set -- "$@" --metadata-file "$meta"
 
         echo ">> building $image:$version (context=$context platforms={{.PLATFORMS}} push={{.PUSH}})"
+        # podman builds into its local storage (what --load does for buildx);
+        # pushing and buildx metadata stay with docker.
+        if [ '{{.CONTAINER_TOOL | default "docker"}}' = podman ]; then
+          if [ '{{.PUSH}}' = 'true' ] || [ -n "$meta" ]; then
+            echo "CONTAINER_TOOL=podman supports neither PUSH=true nor METADATA_FILE" >&2
+            exit 1
+          fi
+          podman build \
+            --file "$dir/Dockerfile" \
+            --platform '{{.PLATFORMS}}' \
+            "$@" \
+            "$context"
+          exit 0
+        fi
         docker buildx build \
           --file "$dir/Dockerfile" \
           --platform '{{.PLATFORMS}}' \
