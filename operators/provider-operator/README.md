@@ -59,8 +59,11 @@ don't know, and kcp's owner binding in new workspaces names the plain ServiceAcc
   (`--connection-apiexport-endpointslice-name`). The reconciler delivers a kubeconfig for
   the referenced ServiceAccount to the provider's remote-providers-agent-server. The kcp URL
   in that kubeconfig is `--connection-kcp-external-url`, by default
-  `--provider-kubeconfig-server-url`. On by default; `--controllers-connection-enabled=false`
-  turns it off.
+  `--provider-kubeconfig-server-url`. To renew the token, the remote provider needs the
+  ServiceAccount to be allowed to create tokens for itself (`create` on
+  `serviceaccounts/token` for its own name). The reconciler checks this with a
+  LocalSubjectAccessReview and reports it in the `TokenRenewalAllowed` condition.
+  On by default; `--controllers-connection-enabled=false` turns it off.
 
 ## Status
 
