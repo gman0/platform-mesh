@@ -71,6 +71,8 @@ import (
 //	task images-<component> REGISTRY=127.0.0.1:<port> REPO=platform-mesh/platform-mesh \
 //	  VERSION=v$PM_VERSION PUSH=false PLATFORMS=linux/<arch>
 //	docker push 127.0.0.1:<port>/platform-mesh/platform-mesh/<image>:v$PM_VERSION
+//	                                     # podman: a docker that runs podman first in PATH
+//	                                     # for the task; podman push --tls-verify=false
 //
 //	# 4. The pinned tools and the release commands of the checkout, a signing
 //	#    key, and the ocm configuration that holds it.
@@ -237,6 +239,20 @@ func (s *snapshot) ocmRepo() string   { return s.registry.url + "/platform-mesh"
 func (s *snapshot) ocmConfig() string { return filepath.Join(s.state, "ocmconfig") }
 func (s *snapshot) bin() string       { return filepath.Join(s.state, "bin") }
 
+// podmanAsDocker writes a `docker` that runs podman into the state
+// directory, and returns the directory, to put first in PATH.
+func (s *snapshot) podmanAsDocker() (string, error) {
+	dir := filepath.Join(s.state, "podman-docker")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", err
+	}
+	script := "#!/bin/sh\nexec podman \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 // withLog points an error at the log with the output of the failed command.
 func (s *snapshot) withLog(err error) error {
 	return fmt.Errorf("%w (output in %s)", err, filepath.Join(s.state, "build.log"))
@@ -330,9 +346,15 @@ func (s *snapshot) imageRef(image string) string {
 // (task images-<component>), for the architecture of the container runtime,
 // and pushes it to the registry.
 func (s *snapshot) buildImages(ctx context.Context, components map[string]component) error {
-	arch, err := s.output(ctx, "", nil, "docker", "version", "-f", "{{.Server.Arch}}")
+	// The architecture of where the containers run (the docker daemon or
+	// the podman machine), which can differ from this machine's.
+	archArgs := []string{"version", "-f", "{{.Server.Arch}}"}
+	if s.o.ContainerRuntime == runtimePodman {
+		archArgs = []string{"info", "-f", "{{.Host.Arch}}"}
+	}
+	arch, err := s.output(ctx, "", nil, s.o.ContainerRuntime, archArgs...)
 	if err != nil {
-		return fmt.Errorf("asking docker for its architecture: %w", err)
+		return fmt.Errorf("asking %s for its architecture: %w", s.o.ContainerRuntime, err)
 	}
 	platform := "linux/" + arch
 
@@ -341,6 +363,18 @@ func (s *snapshot) buildImages(ctx context.Context, components map[string]compon
 	// by side, the installs get in each other's way.
 	if err := s.run(ctx, s.root, nil, "task", "tools:yq"); err != nil {
 		return fmt.Errorf("installing yq: %w", err)
+	}
+
+	// The images-<component> tasks build with `docker buildx build`. On
+	// podman, a `docker` that runs podman goes first in their PATH: podman
+	// takes the same command.
+	var taskEnv []string
+	if s.o.ContainerRuntime == runtimePodman {
+		dir, err := s.podmanAsDocker()
+		if err != nil {
+			return err
+		}
+		taskEnv = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
 	}
 
 	// One step for all of them: they build side by side, and each is
@@ -355,7 +389,7 @@ func (s *snapshot) buildImages(ctx context.Context, components map[string]compon
 					return err
 				}
 				t := s.o.begin("Building image " + name)
-				err := s.buildImage(ctx, t, name, components[name], platform)
+				err := s.buildImage(ctx, t, name, components[name], platform, taskEnv)
 				t.end(err)
 				return err
 			})
@@ -364,9 +398,10 @@ func (s *snapshot) buildImages(ctx context.Context, components map[string]compon
 	})
 }
 
-// buildImage builds and pushes the image of a component, and its further images.
-func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c component, platform string) error {
-	err := s.runTo(ctx, t, s.root, nil, "task", "images-"+name,
+// buildImage builds and pushes the image of a component, and its further
+// images. taskEnv is added to the environment of task images-<component>.
+func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c component, platform string, taskEnv []string) error {
+	err := s.runTo(ctx, t, s.root, taskEnv, "task", "images-"+name,
 		"REGISTRY="+s.registry.pushHost, "REPO="+imageRepo, "VERSION=v"+s.version,
 		"PUSH=false", "PLATFORMS="+platform)
 	if err != nil {
@@ -380,7 +415,9 @@ func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c compo
 	}
 	for _, image := range sortedKeys(extra) {
 		ref := s.imageRef(image)
-		if err := s.runTo(ctx, t, s.root, nil, "docker", "buildx", "build", "--platform", platform, "--load", "--tag", ref, extra[image]); err != nil {
+		// podman takes `buildx build` too, and ignores --load: its builds
+		// go to local storage anyway.
+		if err := s.runTo(ctx, t, s.root, nil, s.o.ContainerRuntime, "buildx", "build", "--platform", platform, "--load", "--tag", ref, extra[image]); err != nil {
 			return err
 		}
 		refs = append(refs, ref)
@@ -388,7 +425,13 @@ func (s *snapshot) buildImage(ctx context.Context, t *task, name string, c compo
 
 	for _, ref := range refs {
 		_, _ = fmt.Fprintf(t, "pushing %s\n", ref)
-		if err := s.run(ctx, "", nil, "docker", "push", "-q", ref); err != nil {
+		// docker treats 127.0.0.0/8 as an insecure registry by itself;
+		// podman has to be told that the registry speaks plain HTTP.
+		pushArgs := []string{"push", "-q", ref}
+		if s.o.ContainerRuntime == runtimePodman {
+			pushArgs = []string{"push", "-q", "--tls-verify=false", ref}
+		}
+		if err := s.run(ctx, "", nil, s.o.ContainerRuntime, pushArgs...); err != nil {
 			return err
 		}
 	}

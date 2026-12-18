@@ -62,10 +62,15 @@ func registryName(cluster string) string {
 	return cluster + "-registry"
 }
 
-// kindNetwork is the container network kind puts its nodes on.
-func kindNetwork() string {
-	if n := os.Getenv("KIND_EXPERIMENTAL_DOCKER_NETWORK"); n != "" {
-		return n
+// kindNetwork is the container network kind puts its nodes on. kind reads
+// a different variable to override it for docker and for podman.
+func kindNetwork(runtime string) string {
+	networkVar := "KIND_EXPERIMENTAL_DOCKER_NETWORK"
+	if runtime == runtimePodman {
+		networkVar = "KIND_EXPERIMENTAL_PODMAN_NETWORK"
+	}
+	if network := os.Getenv(networkVar); network != "" {
+		return network
 	}
 	return "kind"
 }
@@ -77,8 +82,8 @@ func (s *snapshot) ensureRegistry(ctx context.Context) (localRegistry, error) {
 
 	address, err := s.registryAddress(ctx, name)
 	if err != nil {
-		_ = s.run(ctx, "", nil, "docker", "rm", "-f", name)
-		if err := s.startRegistry(ctx, name, kindNetwork()); err != nil {
+		_ = s.run(ctx, "", nil, s.o.ContainerRuntime, "rm", "-f", name)
+		if err := s.startRegistry(ctx, name, kindNetwork(s.o.ContainerRuntime)); err != nil {
 			return localRegistry{}, fmt.Errorf("starting the registry: %w", err)
 		}
 		if address, err = s.registryAddress(ctx, name); err != nil {
@@ -93,14 +98,14 @@ func (s *snapshot) ensureRegistry(ctx context.Context) (localRegistry, error) {
 }
 
 func (s *snapshot) startRegistry(ctx context.Context, name, network string) error {
-	return s.run(ctx, "", nil, "docker", "run", "-d", "--restart=always", "--name", name, "--network", network,
+	return s.run(ctx, "", nil, s.o.ContainerRuntime, "run", "-d", "--restart=always", "--name", name, "--network", network,
 		"-v", name+"-data:/var/lib/registry", "-p", "127.0.0.1::"+registryPort, registryImage)
 }
 
 // registryAddress reads the addresses of the running registry container.
 func (s *snapshot) registryAddress(ctx context.Context, name string) (localRegistry, error) {
 	format := fmt.Sprintf(`{{.State.Running}} {{(index (index .NetworkSettings.Ports "%s/tcp") 0).HostPort}}`, registryPort)
-	out, err := s.output(ctx, "", nil, "docker", "inspect", "-f", format, name)
+	out, err := s.output(ctx, "", nil, s.o.ContainerRuntime, "inspect", "-f", format, name)
 	if err != nil {
 		return localRegistry{}, err
 	}
@@ -116,8 +121,8 @@ func (s *snapshot) registryAddress(ctx context.Context, name string) (localRegis
 
 // registryProxy starts an HTTP proxy for the release tools. They publish
 // to the registry under the address the cluster pulls from, but this
-// machine cannot resolve container names (and with Docker Desktop cannot
-// reach container addresses either). The proxy sends
+// machine cannot resolve container names (and with rootless podman or
+// Docker Desktop cannot reach container addresses either). The proxy sends
 // those requests to the registry's port on 127.0.0.1. It returns the
 // proxy's URL, to use as HTTP_PROXY, and stops when ctx is done.
 func registryProxy(ctx context.Context, registry localRegistry) (string, error) {
@@ -211,10 +216,10 @@ func (o *Options) configureNodes(registry localRegistry) error {
 	return nil
 }
 
-// removeRegistry removes the registry container and its volume. Neither
-// existing is not an error.
-func removeRegistry(ctx context.Context, cluster string) {
+// removeRegistry removes the registry container and its volume with the
+// container runtime's CLI. It is not an error if they do not exist.
+func removeRegistry(ctx context.Context, runtime, cluster string) {
 	name := registryName(cluster)
-	_ = runQuiet(ctx, "docker", "rm", "-f", name)
-	_ = runQuiet(ctx, "docker", "volume", "rm", "-f", name+"-data")
+	_ = runQuiet(ctx, runtime, "rm", "-f", name)
+	_ = runQuiet(ctx, runtime, "volume", "rm", "-f", name+"-data")
 }

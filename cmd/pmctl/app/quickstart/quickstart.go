@@ -50,6 +50,7 @@ const (
 
 	runtimeAuto   = "auto"
 	runtimeDocker = "docker"
+	runtimePodman = "podman"
 )
 
 // keycloakFlags are the flags that configure Keycloak, and do nothing for Dex.
@@ -77,8 +78,8 @@ repository (--git-root, default: the one of the current directory), whatever
 is in its working tree: the images, the charts and the OCM components are
 built with the checkout's own release tooling, published to a registry
 container next to the cluster, and installed from there. Over an installed
-release this is the upgrade test of that tree. It needs docker (no other
-container runtime builds the images yet), go and task.
+release this is the upgrade test of that tree. It needs docker or podman
+(nerdctl does not build the images yet), go and task.
 
 The kubeconfig of the cluster and the admin kubeconfig of kcp are written to
 files of their own; ~/.kube/config is not touched.`
@@ -134,7 +135,7 @@ func (o *ClusterOptions) Validate() error {
 		return errors.New("--name must not be empty")
 	}
 	switch o.ContainerRuntime {
-	case runtimeAuto, runtimeDocker, "podman", "nerdctl":
+	case runtimeAuto, runtimeDocker, runtimePodman, "nerdctl":
 		return nil
 	default:
 		return fmt.Errorf("--container-runtime must be one of auto|docker|podman|nerdctl, got %q", o.ContainerRuntime)
@@ -261,7 +262,7 @@ func NewQuickstartCommand(streams genericiooptions.IOStreams) *cobra.Command {
 	o.AddFlags(cmd)
 	cmd.Flags().StringVar(&o.Version, "version", o.Version, "Platform Mesh release to install, e.g. v26.10.2 (default: the latest release).")
 	cmd.Flags().StringVar(&o.SigningIdentity, "signing-identity", o.SigningIdentity, "Identity that made the keyless signature of --version, e.g. https://github.com/platform-mesh/platform-mesh/.github/workflows/job-publish.yml@refs/heads/main for a prerelease (default: the release tag of --version).")
-	cmd.Flags().BoolVar(&o.Dev, "dev", o.Dev, "Build and install the working tree of the checkout at --git-root instead of a release. Needs docker.")
+	cmd.Flags().BoolVar(&o.Dev, "dev", o.Dev, "Build and install the working tree of the checkout at --git-root instead of a release. Needs docker or podman.")
 	cmd.Flags().StringVar(&o.GitRoot, "git-root", o.GitRoot, "platform-mesh checkout that --dev builds (default: the repository of the current directory).")
 	cmd.Flags().IntVar(&o.ParallelBuilds, "parallel-build", o.ParallelBuilds, "Number of images --dev builds at a time.")
 	cmd.Flags().StringSliceVar(&o.SkipComponents, "skip-components", o.SkipComponents, "Optional components of ocm/components.yaml that --dev does not build, e.g. terminal-controller-manager. They cannot be enabled in the installation.")
@@ -308,15 +309,32 @@ func (o *Options) Complete(cmd *cobra.Command, _ []string) error {
 		}
 		o.GitRoot = strings.TrimSpace(string(root))
 
-		// The build is docker only, and the registry it publishes to has
-		// to sit next to the kind node. So kind does not get to pick
-		// another runtime (KIND_EXPERIMENTAL_PROVIDER, or docker not
-		// running); Validate fails when docker is not usable.
+		// --dev builds the images with the runtime's CLI and runs the
+		// registry as a container next to the kind node, so kind has to use
+		// the same runtime. It is chosen here instead of by kind; Validate
+		// checks that it works.
 		if o.ContainerRuntime == runtimeAuto {
-			o.ContainerRuntime = runtimeDocker
+			o.ContainerRuntime = detectRuntime()
 		}
 	}
 	return nil
+}
+
+// detectRuntime picks the runtime for --dev with auto: KIND_EXPERIMENTAL_PROVIDER
+// if set (kind reads it too), else docker if its daemon answers, else podman
+// if it works. If neither works it returns docker, and Validate reports what
+// is missing.
+func detectRuntime() string {
+	if provider := os.Getenv("KIND_EXPERIMENTAL_PROVIDER"); provider != "" {
+		return provider
+	}
+	if requireDocker() == nil {
+		return runtimeDocker
+	}
+	if requirePodman() == nil {
+		return runtimePodman
+	}
+	return runtimeDocker
 }
 
 // Validate checks the options.
@@ -362,16 +380,19 @@ func (o *Options) Validate() error {
 	if o.SigningIdentity != "" {
 		return errors.New("--signing-identity is only used with --version, not --dev")
 	}
-	if o.ContainerRuntime != runtimeDocker {
-		return fmt.Errorf("--dev only works with docker for now, not %s", o.ContainerRuntime)
+	if o.ContainerRuntime != runtimeDocker && o.ContainerRuntime != runtimePodman {
+		return fmt.Errorf("--dev works with docker and podman, not %s", o.ContainerRuntime)
 	}
 	if _, err := os.Stat(filepath.Join(o.GitRoot, "ocm", "components.yaml")); err != nil {
 		return fmt.Errorf("%s is not a platform-mesh checkout: %w", o.GitRoot, err)
 	}
-	for _, tool := range []string{"docker", "go", "task"} {
+	for _, tool := range []string{o.ContainerRuntime, "go", "task"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			return fmt.Errorf("--dev needs %s: %w", tool, err)
 		}
+	}
+	if o.ContainerRuntime == runtimePodman {
+		return requirePodman()
 	}
 	return requireDocker()
 }
@@ -387,7 +408,18 @@ func requireDocker() error {
 	}
 	// podman answers for docker when podman-docker is installed.
 	if out, err := exec.Command("docker", "--version").Output(); err == nil && strings.Contains(strings.ToLower(string(out)), "podman") {
-		return fmt.Errorf("--dev only works with docker for now, and the docker command is %s", strings.TrimSpace(string(out)))
+		return fmt.Errorf("the docker command is %s: use --container-runtime=podman", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// requirePodman fails unless podman works; on macOS that needs a running
+// podman machine. Otherwise the build would fail later, with a less clear
+// error.
+func requirePodman() error {
+	out, err := exec.Command("podman", "info", "--format", "{{.Host.Arch}}").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("--dev needs a working podman: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
